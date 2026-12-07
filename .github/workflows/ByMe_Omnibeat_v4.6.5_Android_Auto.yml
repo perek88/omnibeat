@@ -1,0 +1,573 @@
+name: Build ByMe Omnibeat v4.6.5 Android + Wear OS Tile
+
+on:
+  push:
+    branches: [dot-build-omnibeat-4.6.4]
+    paths: [.github/workflows/ByMe_Omnibeat_v4.6.5_Android_Auto.yml]
+  workflow_dispatch:
+    inputs:
+      allow_fresh_install:
+        description: 'Allow APK with temporary signing key (NOT an update; existing data may be lost)'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Check out OmniBeat fork
+        uses: actions/checkout@v4
+
+      - name: Apply Omnibeat v4.6.4 overlay and Android Auto fixes
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY_OVERLAY'
+          import base64, pathlib, re
+          previous = pathlib.Path(".github/workflows/ByMe_Omnibeat_v4.6.4_Artwork_Playlist_Favorites_FIX.yml").read_text()
+          match = re.search(r"'([A-Za-z0-9+/=]{10000,})'", previous)
+          pathlib.Path("/tmp/omnibeat-custom-overlay-v464.tar.gz").write_bytes(base64.b64decode(match.group(1), validate=True))
+          PY_OVERLAY
+          echo '6cc7620514fe13d8adb62fc4a9312850af5887e618db8640f04d8d02a2e8839a  /tmp/omnibeat-custom-overlay-v464.tar.gz' | sha256sum -c -
+          tar xzf /tmp/omnibeat-custom-overlay-v464.tar.gz -C "$GITHUB_WORKSPACE"
+          cat > /tmp/omnibeat-465.patch <<'AUTO_PATCH'
+          --- a/app/src/main/java/omnibeat/app/data/StationRepository.kt
+          +++ b/app/src/main/java/omnibeat/app/data/StationRepository.kt
+          @@ -56,6 +56,7 @@
+           // Restore the exact list and the playback navigation queue, not only the station.
+           private val lastSelectedCollectionIdKey = stringPreferencesKey("last_selected_collection_id")
+           private val lastNavigationQueueIdsKey = stringPreferencesKey("last_navigation_queue_ids")
+          +private val lastPlaybackParentKey = stringPreferencesKey("last_playback_parent")
+           private val lastPlaybackPageKey = stringPreferencesKey("last_playback_page")
+           private val lastPlaybackCollectionIdKey = stringPreferencesKey("last_playback_collection_id")
+           private val lastPlayedStationIdKey = stringPreferencesKey("last_played_station_id")
+          @@ -228,6 +229,9 @@
+               val lastNavigationQueueIds: Flow<List<String>> = context.stationDataStore.data
+                   .map { preferences -> decodeStringList(preferences[lastNavigationQueueIdsKey]) }
+           
+          +    val lastPlaybackParent: Flow<String?> = context.stationDataStore.data
+          +        .map { it[lastPlaybackParentKey] }
+          +
+               val lastPlaybackPage: Flow<String?> = context.stationDataStore.data
+                   .map { it[lastPlaybackPageKey] }
+           
+          @@ -389,8 +393,10 @@
+                   }
+               }
+           
+          -    suspend fun savePlaybackContext(pageName: String, collectionId: String?) {
+          -        context.stationDataStore.edit { preferences ->
+          +    suspend fun savePlaybackContext(pageName: String, collectionId: String?, mediaParent: String? = null) {
+          +        context.stationDataStore.edit { preferences ->
+          +            if (mediaParent == null) preferences.remove(lastPlaybackParentKey)
+          +            else preferences[lastPlaybackParentKey] = mediaParent
+                       preferences[lastPlaybackPageKey] = pageName
+                       if (collectionId.isNullOrBlank()) preferences.remove(lastPlaybackCollectionIdKey)
+                       else preferences[lastPlaybackCollectionIdKey] = collectionId
+          @@ -422,6 +428,21 @@
+                       preferences[customStationOrderKey] = encodeStringList(importResult.customStationOrder)
+                       preferences[customFavoriteOrderKey] = encodeStringList(importResult.customFavoriteOrder)
+                   }
+          +    }
+          +
+          +    // Mutate only this station in the latest stored library, not a UI snapshot.
+          +    suspend fun toggleStationFavorite(stationId: String): Boolean {
+          +        var found = false
+          +        context.stationDataStore.edit { preferences ->
+          +            val current = preferences[stationsJsonKey]?.let(::decodeStations) ?: bundledStations
+          +            if (current.any { it.id == stationId }) {
+          +                preferences[stationsJsonKey] = encodeStations(current.map { station ->
+          +                    if (station.id == stationId) station.copy(isFavorite = !station.isFavorite) else station
+          +                })
+          +                found = true
+          +            }
+          +        }
+          +        return found
+               }
+           
+               suspend fun saveStations(stations: List<Station>) {
+          @@ -444,6 +465,7 @@
+                       preferences[stationCollectionsKey] = encodeStationCollections(emptyList())
+                       preferences.remove(lastSelectedCollectionIdKey)
+                       preferences.remove(lastNavigationQueueIdsKey)
+          +            preferences.remove(lastPlaybackParentKey)
+                       preferences.remove(lastPlaybackPageKey)
+                       preferences.remove(lastPlaybackCollectionIdKey)
+                       preferences.remove(lastPlayedStationIdKey)
+          --- a/app/src/main/java/omnibeat/app/playback/PlaybackService.kt
+          +++ b/app/src/main/java/omnibeat/app/playback/PlaybackService.kt
+          @@ -142,7 +142,7 @@
+                   get() = ::castController.isInitialized && castController.isConnected
+               private var artworkNetworkCallback: ConnectivityManager.NetworkCallback? = null
+               private var mediaSession: MediaLibrarySession? = null
+          -    private var lastSpotifyMediaButtonEnabled: Boolean? = null
+          +    private var lastMediaButtons: Pair<Boolean, Boolean?>? = null
+               private lateinit var library: StationMediaLibrary
+               private var stations: List<Station> = emptyList()
+               private var resolveJob: Job? = null
+          @@ -212,6 +212,9 @@
+                       this, repository, scope,
+                       onStationsLoaded = { stations = it },
+                       onPlaybackRejected = { if (!playbackRequested) stopPlaybackService() },
+          +            currentFavoriteStationId = {
+          +                state.value.takeUnless { it.previewing }?.selectedStation?.id
+          +            },
+                       onSpotifySearchRequested = ::searchCurrentTrackOnSpotify,
+                   )
+                   setMediaNotificationProvider(DefaultMediaNotificationProvider.Builder(this).build().apply {
+          @@ -322,11 +325,14 @@
+                               !playback.trackTitle.isNullOrBlank() ||
+                               (playback.trackStatus == null && playback.trackText.isNotBlank())
+                           )
+          -                if (lastSpotifyMediaButtonEnabled != spotifyEnabled) {
+          -                    lastSpotifyMediaButtonEnabled = spotifyEnabled
+          -                    mediaSession?.setMediaButtonPreferences(
+          -                        listOf(library.spotifySearchButton(spotifyEnabled)),
+          -                    )
+          +                val favorite = playback.selectedStation?.isFavorite.takeUnless { playback.previewing }
+          +                val buttons = spotifyEnabled to favorite
+          +                if (lastMediaButtons != buttons) {
+          +                    lastMediaButtons = buttons
+          +                    mediaSession?.setMediaButtonPreferences(buildList {
+          +                        favorite?.let { add(library.favoriteButton(it)) }
+          +                        if (spotifyEnabled) add(library.spotifySearchButton(true))
+          +                    })
+                           }
+                           WearPhoneBridge.scheduleBroadcast(this@PlaybackService)
+                           NowPlayingWidgetProvider.updateAll(this@PlaybackService, playback)
+          @@ -1798,6 +1804,8 @@
+                       // setMediaItem/playFromMediaId selection and not a second play().
+                       // Previously this method set playbackRequested=false, leaving the
+                       // new station selected but silent. Start the station now instead.
+          +            val selectedMediaId = requireNotNull(selected).mediaId
+          +            scope.launch { library.rememberPlaybackParent(selectedMediaId) }
+                       playStationAt(stationIndex, queueIds)
+                       return Futures.immediateVoidFuture()
+                   }
+          --- a/app/src/main/java/omnibeat/app/playback/StationMediaLibrary.kt
+          +++ b/app/src/main/java/omnibeat/app/playback/StationMediaLibrary.kt
+          @@ -40,9 +40,43 @@
+               private val scope: CoroutineScope,
+               private val onStationsLoaded: (List<Station>) -> Unit,
+               private val onPlaybackRejected: () -> Unit,
+          +    private val currentFavoriteStationId: () -> String?,
+               private val onSpotifySearchRequested: () -> Boolean,
+           ) : MediaLibrarySession.Callback {
+               private val spotifySearchCommand = SessionCommand("omnibeat.action.SEARCH_SPOTIFY", Bundle.EMPTY)
+          +
+          +    private val favoriteCommand = SessionCommand("omnibeat.action.TOGGLE_FAVORITE", Bundle.EMPTY)
+          +
+          +    fun favoriteButton(isFavorite: Boolean): CommandButton =
+          +        CommandButton.Builder()
+          +            .setDisplayName(context.resources.appString(
+          +                if (isFavorite) R.string.action_remove_favorite else R.string.action_add_favorite,
+          +            ))
+          +            .setSessionCommand(favoriteCommand)
+          +            .setCustomIconResId(if (isFavorite) R.drawable.ic_favorite else R.drawable.ic_favorite_border)
+          +            .setSlots(CommandButton.SLOT_BACK_SECONDARY, CommandButton.SLOT_FORWARD_SECONDARY, CommandButton.SLOT_OVERFLOW)
+          +            .build()
+          +
+          +    suspend fun rememberPlaybackParent(mediaId: String) {
+          +        val parent = parentId(mediaId)
+          +        val collectionId = parent.takeIf { it.startsWith(COLLECTION_PREFIX) }
+          +            ?.let { Uri.decode(it.removePrefix(COLLECTION_PREFIX)) }
+          +        repository.savePlaybackContext(
+          +            if (parent == FAVORITES) MainPage.Favorites.name else MainPage.Stations.name,
+          +            collectionId, parent,
+          +        )
+          +    }
+          +
+          +    private suspend fun resumeParent(library: Library, station: Station): String {
+          +        if (!repository.rememberLastStation.first()) return ALL
+          +        val fallback = when (repository.lastPlaybackPage.first()) {
+          +            MainPage.Favorites.name -> FAVORITES
+          +            MainPage.Stations.name -> repository.lastPlaybackCollectionId.first()?.let { COLLECTION_PREFIX + Uri.encode(it) }
+          +            else -> null
+          +        }
+          +        val parent = repository.lastPlaybackParent.first() ?: fallback ?: ALL
+          +        return parent.takeIf { library.stationsIn(it)?.any { item -> item.id == station.id } == true } ?: ALL
+          +    }
+           
+               fun spotifySearchButton(enabled: Boolean): CommandButton =
+                   CommandButton.Builder(CommandButton.ICON_PLUS_CIRCLE_UNFILLED)
+          @@ -71,6 +105,7 @@
+                   // catalogue commands needed by Wear OS media browsers.
+                   val commands = ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS.buildUpon()
+                       .add(spotifySearchCommand)
+          +            .add(favoriteCommand)
+                       .build()
+                   // Some Wear OS / companion media controllers are not marked trusted.
+                   // The default for these controllers can be read-only (art/track/list
+          @@ -104,6 +139,14 @@
+                   customCommand: SessionCommand,
+                   args: Bundle,
+               ): ListenableFuture<SessionResult> {
+          +        if (customCommand.customAction == favoriteCommand.customAction) {
+          +            val id = currentFavoriteStationId()
+          +                ?: return Futures.immediateFuture(SessionResult(SessionResult.RESULT_ERROR_BAD_VALUE))
+          +            return future {
+          +                SessionResult(if (repository.toggleStationFavorite(id)) SessionResult.RESULT_SUCCESS
+          +                    else SessionResult.RESULT_ERROR_BAD_VALUE)
+          +            }
+          +        }
+                   if (customCommand.customAction == spotifySearchCommand.customAction) {
+                       Log.i("OmniBeatSpotify", "Spotify custom command received from ${controller.packageName}")
+                       val opened = onSpotifySearchRequested()
+          @@ -309,10 +352,13 @@
+                   val queue: List<Station>
+                   val selected: Station?
+                   val parent: String
+          -        if (query != null) {
+          +        if (query != null && query.isBlank()) {
+          +            selected = resumeStation(library)
+          +            parent = selected?.let { resumeParent(library, it) } ?: ALL
+          +            queue = library.stationsIn(parent).orEmpty()
+          +        } else if (query != null) {
+                       queue = library.search(query.trim())
+          -            selected = if (query.isBlank()) resumeStation(library) else
+          -                queue.find { it.title.equals(query.trim(), ignoreCase = true) } ?: queue.firstOrNull()
+          +            selected = queue.find { it.title.equals(query.trim(), ignoreCase = true) } ?: queue.firstOrNull()
+                       parent = ALL
+                   } else {
+                       parent = parentId(requested.mediaId)
+          @@ -345,9 +391,10 @@
+                       onPlaybackRejected()
+                       throw IllegalArgumentException(message)
+                   }
+          -        val queue = if (isForPlayback) library.stationsIn(ALL).orEmpty() else listOf(selected)
+          +        val parent = resumeParent(library, selected)
+          +        val queue = if (isForPlayback) library.stationsIn(parent).orEmpty() else listOf(selected)
+                   MediaSession.MediaItemsWithStartPosition(
+          -            queue.map { stationItem(context, it, showArtwork = library.showArtwork) },
+          +            queue.map { stationItem(context, it, parent, library.showArtwork) },
+                       queue.indexOfFirst { it.id == selected.id }, C.TIME_UNSET,
+                   )
+               }
+          --- a/app/src/main/java/omnibeat/app/ui/OmniBeatApp.kt
+          +++ b/app/src/main/java/omnibeat/app/ui/OmniBeatApp.kt
+          @@ -729,13 +729,7 @@
+                   }
+           
+                   fun toggleFavorite(station: Station) {
+          -            val index = stations.indexOfFirst { it.id == station.id }
+          -            if (index == -1) return
+          -            val nextStations = stations.toMutableList().also { list ->
+          -                list[index] = list[index].copy(isFavorite = !list[index].isFavorite)
+          -            }
+          -            stations = nextStations
+          -            scope.launch { repository.saveStations(nextStations) }
+          +            scope.launch { repository.toggleStationFavorite(station.id) }
+                   }
+           
+                   fun navigationStations(): List<Station> {
+          --- a/gradle.properties
+          +++ b/gradle.properties
+          @@ -13,5 +13,5 @@
+           # org.gradle.parallel=true
+           # Kotlin code style for this project: "official" or "obsolete":
+           kotlin.code.style=official
+          -app.versionName=1.9.2-custom4.6.4
+          -app.versionCode=168
+          +app.versionName=1.9.2-custom4.6.5
+          +app.versionCode=169
+          AUTO_PATCH
+          git apply --check /tmp/omnibeat-465.patch
+          git apply /tmp/omnibeat-465.patch
+          grep -qx 'app.versionCode=169' gradle.properties
+          echo "Applied Omnibeat 4.6.5: Android Auto restores the source list and shares favorites with the phone."
+
+      - name: Find logos for bundled stations
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p app/src/main/res/raw
+          python3 - <<'PYLOGOS'
+          import json
+          import re
+          import time
+          import urllib.parse
+          import urllib.request
+          from concurrent.futures import ThreadPoolExecutor, as_completed
+          from pathlib import Path
+          from urllib.parse import urlparse
+
+          source = Path('app/src/main/res/raw/default_stations.txt')
+          out = Path('app/src/main/res/raw/default_station_logos.json')
+
+          blocks = [b for b in re.split(r'\r?\n\s*\r?\n', source.read_text(encoding='utf-8').strip()) if b.strip()]
+          stations = []
+          for block in blocks:
+              lines = [x.strip() for x in block.splitlines() if x.strip()]
+              if len(lines) >= 2:
+                  stations.append((lines[0], lines[1]))
+
+          bases = [
+              'https://de1.api.radio-browser.info',
+              'https://de2.api.radio-browser.info',
+              'https://fi1.api.radio-browser.info',
+          ]
+          headers = {'User-Agent': 'OmniBeat-Custom-Build/1.0', 'Accept': 'application/json'}
+
+          def read_json(path):
+              last = None
+              for base in bases:
+                  try:
+                      req = urllib.request.Request(base + path, headers=headers)
+                      with urllib.request.urlopen(req, timeout=7) as r:
+                          return json.loads(r.read().decode('utf-8'))
+                  except Exception as e:
+                      last = e
+              raise last or RuntimeError('Radio Browser request failed')
+
+          def norm_name(value):
+              return re.sub(r'[^a-z0-9]+', '', value.lower())
+
+          def host(value):
+              try:
+                  return (urlparse(value).hostname or '').lower().removeprefix('www.')
+              except Exception:
+                  return ''
+
+          def valid_logo(value):
+              return isinstance(value, str) and value.strip().lower().startswith(('http://','https://'))
+
+          def choose_by_name(title, stream_url, rows):
+              target = norm_name(title)
+              target_host = host(stream_url)
+              scored = []
+              for row in rows:
+                  logo = (row.get('favicon') or '').strip()
+                  if not valid_logo(logo):
+                      continue
+                  name = (row.get('name') or '').strip()
+                  n = norm_name(name)
+                  row_url = (row.get('url_resolved') or row.get('url') or '').strip()
+                  row_host = host(row_url)
+                  score = 0
+                  if n == target and target:
+                      score += 100
+                  elif target and (target in n or n in target) and min(len(target), len(n)) >= 6:
+                      score += 55
+                  if target_host and row_host and (target_host == row_host or target_host.endswith('.'+row_host) or row_host.endswith('.'+target_host)):
+                      score += 80
+                  if score >= 80:
+                      scored.append((score, logo))
+              return max(scored, default=(0, None))[1]
+
+          def lookup(item):
+              title, stream_url = item
+              try:
+                  by_url = '/json/stations/byurl?' + urllib.parse.urlencode({'url': stream_url})
+                  rows = read_json(by_url)
+                  for row in rows:
+                      logo = (row.get('favicon') or '').strip()
+                      if valid_logo(logo):
+                          return stream_url, logo, 'url'
+
+                  search = '/json/stations/search?' + urllib.parse.urlencode({
+                      'name': title,
+                      'hidebroken': 'false',
+                      'order': 'votes',
+                      'reverse': 'true',
+                      'limit': '12',
+                  })
+                  rows = read_json(search)
+                  logo = choose_by_name(title, stream_url, rows)
+                  if logo:
+                      return stream_url, logo, 'name'
+              except Exception as e:
+                  return stream_url, None, f'error:{type(e).__name__}'
+              return stream_url, None, 'none'
+
+          logos = {}
+          stats = {'url': 0, 'name': 0, 'none': 0, 'error': 0}
+          with ThreadPoolExecutor(max_workers=6) as pool:
+              futures = [pool.submit(lookup, item) for item in stations]
+              for i, future in enumerate(as_completed(futures), 1):
+                  stream_url, logo, method = future.result()
+                  if logo:
+                      logos[stream_url] = logo
+                      stats[method] = stats.get(method, 0) + 1
+                  elif method.startswith('error:'):
+                      stats['error'] += 1
+                  else:
+                      stats['none'] += 1
+                  if i % 20 == 0 or i == len(futures):
+                      print(f'Logo lookup: {i}/{len(futures)}; found {len(logos)}')
+
+          out.write_text(json.dumps(logos, ensure_ascii=False, indent=2, sort_keys=True), encoding='utf-8')
+          print(f'Logo lookup complete: {len(logos)}/{len(stations)} logos. Details: {stats}')
+          PYLOGOS
+          test -f app/src/main/res/raw/default_station_logos.json
+          head -c 300 app/src/main/res/raw/default_station_logos.json || true
+          echo
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Prepare Android 37.0 SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)"
+          test -x "$SDKMANAGER"
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install \
+            'platform-tools' \
+            'platforms;android-37.0' \
+            'build-tools;37.0.0'
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+
+      # A different signing certificate makes Android refuse an in-place update.
+      # The private key for an already installed APK cannot be recovered from the APK.
+      - name: Require persistent signing key for updates
+        shell: bash
+        env:
+          SIGNING_KEY_B64: ${{ secrets.OMNIBEAT_DEBUG_KEYSTORE_BASE64 }}
+          ALLOW_FRESH_INSTALL: ${{ inputs.allow_fresh_install }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SIGNING_KEY_B64" ]; then
+            if [ "$ALLOW_FRESH_INSTALL" != 'true' ]; then
+              echo '::error::Missing OMNIBEAT_DEBUG_KEYSTORE_BASE64 secret; refusing unsigned-for-updates build.'
+              exit 1
+            fi
+            echo '::warning::This APK will be signed with a temporary debug key and can ONLY be installed cleanly.'
+            echo 'OMNIBEAT_STABLE_KEYSTORE=false' >> "$GITHUB_ENV"
+          else
+            mkdir -p "$HOME/.android"
+            printf '%s' "$SIGNING_KEY_B64" | base64 -d > "$HOME/.android/debug.keystore"
+            chmod 600 "$HOME/.android/debug.keystore"
+            keytool -list -keystore "$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey >/dev/null
+            expected="$(keytool -list -v -keystore "$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey \
+              | sed -n 's/^[[:space:]]*SHA256:[[:space:]]*//p' | head -n 1 | tr -d ':\r' | tr '[:upper:]' '[:lower:]')"
+            if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+              echo '::error::Unable to read the signing certificate fingerprint.'
+              exit 1
+            fi
+            echo "OMNIBEAT_EXPECTED_CERT=$expected" >> "$GITHUB_ENV"
+            echo 'OMNIBEAT_STABLE_KEYSTORE=true' >> "$GITHUB_ENV"
+            echo "Stable key certificate SHA-256: $expected"
+          fi
+
+      - name: Build GitHub debug APK
+        shell: bash
+        run: |
+          chmod +x ./gradlew
+          ./gradlew --no-daemon --stacktrace :app:assembleGithubDebug :wear:assembleDebug
+
+      # Gradle's default debug APK was using a DIFFERENT signing key from the
+      # restored $HOME/.android/debug.keystore in v3.7-v3.9. Re-sign the actual
+      # final installable APK and refuse upload if certificates do not match.
+      - name: Sign final APK with persistent key and VERIFY certificate
+        if: env.OMNIBEAT_STABLE_KEYSTORE == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK=app/build/outputs/apk/github/debug/app-github-debug.apk
+          APKSIGNER="${ANDROID_SDK_ROOT}/build-tools/37.0.0/apksigner"
+          test -f "$APK"
+          "$APKSIGNER" sign \
+            --ks "$HOME/.android/debug.keystore" \
+            --ks-key-alias androiddebugkey \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --out /tmp/omnibeat-stable-signed.apk \
+            "$APK"
+          "$APKSIGNER" verify --print-certs /tmp/omnibeat-stable-signed.apk | tee /tmp/omnibeat-signature-verification.txt
+          actual="$(grep -m1 'certificate SHA-256 digest:' /tmp/omnibeat-signature-verification.txt | sed -E 's/.*digest:[[:space:]]*([0-9a-f]+).*/\1/')"
+          if [ "$actual" != "$OMNIBEAT_EXPECTED_CERT" ]; then
+            echo "::error::APK is NOT signed with persistent key. Expected $OMNIBEAT_EXPECTED_CERT but got $actual"
+            exit 1
+          fi
+          mv /tmp/omnibeat-stable-signed.apk "$APK"
+          echo "Verified FINAL APK certificate SHA-256: $actual"
+          echo "### Verified stable APK signature: $actual" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Sign Wear OS APK and validate pairing identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          WATCH_APK=wear/build/outputs/apk/debug/wear-debug.apk
+          PHONE_APK=app/build/outputs/apk/github/debug/app-github-debug.apk
+          APKSIGNER="${ANDROID_SDK_ROOT}/build-tools/37.0.0/apksigner"
+          AAPT="${ANDROID_SDK_ROOT}/build-tools/37.0.0/aapt"
+          test -f "$WATCH_APK"
+          if [ "${OMNIBEAT_STABLE_KEYSTORE:-false}" = 'true' ]; then
+            "$APKSIGNER" sign \
+              --ks "$HOME/.android/debug.keystore" \
+              --ks-key-alias androiddebugkey \
+              --ks-pass pass:android \
+              --key-pass pass:android \
+              --out /tmp/omnibeat-wear-signed.apk \
+              "$WATCH_APK"
+            mv /tmp/omnibeat-wear-signed.apk "$WATCH_APK"
+          fi
+          "$APKSIGNER" verify --print-certs "$WATCH_APK" | tee /tmp/omnibeat-wear-signature.txt
+          "$APKSIGNER" verify --print-certs "$PHONE_APK" | tee /tmp/omnibeat-phone-signature.txt
+          watch_cert="$(grep -m1 'certificate SHA-256 digest:' /tmp/omnibeat-wear-signature.txt | sed -E 's/.*digest:[[:space:]]*([0-9a-f]+).*/\1/')"
+          phone_cert="$(grep -m1 'certificate SHA-256 digest:' /tmp/omnibeat-phone-signature.txt | sed -E 's/.*digest:[[:space:]]*([0-9a-f]+).*/\1/')"
+          test "$watch_cert" = "$phone_cert" || { echo '::error::Phone/Wear signing certificates differ; Data Layer cannot pair.'; exit 1; }
+          if [ "${OMNIBEAT_STABLE_KEYSTORE:-false}" = 'true' ]; then
+            test "$watch_cert" = "$OMNIBEAT_EXPECTED_CERT" || { echo '::error::Wear signature differs from stable key'; exit 1; }
+          fi
+          watch_pkg="$("$AAPT" dump badging "$WATCH_APK" | sed -n "s/^package: name='\([^']*\)'.*/\1/p" | head -n1)"
+          phone_pkg="$("$AAPT" dump badging "$PHONE_APK" | sed -n "s/^package: name='\([^']*\)'.*/\1/p" | head -n1)"
+          test "$watch_pkg" = "$phone_pkg" || { echo '::error::Phone/Wear package ids differ; Wear Data Layer needs the same package.'; exit 1; }
+          echo "Phone and Wear both signed: $watch_cert (package: $watch_pkg)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Prepare APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK=app/build/outputs/apk/github/debug/app-github-debug.apk
+          test -f "$APK"
+          mkdir -p output
+          cp "$APK" output/ByMe_Omnibeat_Android_v4.6.5.apk
+          cp wear/build/outputs/apk/debug/wear-debug.apk output/ByMe_Omnibeat_Wear_OS_v4.6.5.apk
+          sha256sum output/ByMe_Omnibeat_Wear_OS_v4.6.5.apk > output/Wear_SHA256.txt
+          "${ANDROID_SDK_ROOT}/build-tools/37.0.0/apksigner" verify --print-certs output/ByMe_Omnibeat_Wear_OS_v4.6.5.apk > output/Wear_APK_signature.txt
+          cp app/src/main/res/raw/default_station_logos.json output/station_logos_found.json
+          sha256sum output/ByMe_Omnibeat_Android_v4.6.5.apk | tee output/SHA256.txt
+          "${ANDROID_SDK_ROOT}/build-tools/37.0.0/apksigner" verify --print-certs "$APK" | tee output/APK_signature.txt
+          if [ "${OMNIBEAT_STABLE_KEYSTORE:-false}" = 'true' ]; then
+            actual="$(grep -m1 'certificate SHA-256 digest:' output/APK_signature.txt | sed -E 's/.*digest:[[:space:]]*([0-9a-f]+).*/\1/')"
+            test "$actual" = "$OMNIBEAT_EXPECTED_CERT" || { echo '::error::Uploaded APK signing certificate mismatch'; exit 1; }
+          fi
+          echo '### ByMe Omnibeat APK identity' >> "$GITHUB_STEP_SUMMARY"
+          "${ANDROID_SDK_ROOT}/build-tools/37.0.0/aapt" dump badging "$APK" | grep '^package:' | tee -a "$GITHUB_STEP_SUMMARY"
+          grep 'certificate SHA-256 digest:' output/APK_signature.txt | tee -a "$GITHUB_STEP_SUMMARY"
+          echo 'For an in-place update, Android requires the *same signing certificate* as the installed APK.' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload installable APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ByMe-Omnibeat-v4.6.5-Android-and-Wear-APK
+          path: output/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload build reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ByMe-Omnibeat-v4.6.5-build-reports
+          path: |
+            app/build/reports/**
+            app/build/outputs/logs/**
+            wear/build/reports/**
+            wear/build/outputs/logs/**
+          if-no-files-found: ignore
+          retention-days: 7
